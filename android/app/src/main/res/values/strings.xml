@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Koel</string>
+    <string name="title_activity_main">Koel</string>
+    <string name="package_name">dev.lored.koelwebview</string>
+    <string name="custom_url_scheme">dev.lored.koelwebview</string>
+</resources>

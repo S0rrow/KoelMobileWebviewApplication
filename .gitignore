@@ -1,0 +1,25 @@
+# Environment
+.env
+.env.local
+
+# Node / Vite
+node_modules/
+dist/
+
+# Android build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/capacitor-cordova-android-plugins/
+
+# Android Studio / IntelliJ
+android/.idea/
+*.iml
+
+# Local Android configuration
+android/local.properties
+
+# Generated Capacitor web assets
+android/app/src/main/assets/public/
+android/app/src/main/assets/capacitor.config.json
+android/app/src/main/assets/capacitor.plugins.json
