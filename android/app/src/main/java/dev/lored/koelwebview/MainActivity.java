@@ -1,5 +1,9 @@
 package dev.lored.koelwebview;
 
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -8,7 +12,6 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
@@ -16,15 +19,21 @@ import android.os.Build;
 import android.os.Bundle;
 import android.support.v4.media.session.MediaSessionCompat;
 import android.webkit.JavascriptInterface;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
 import androidx.core.app.ActivityCompat;
 import androidx.core.app.NotificationCompat;
 import androidx.core.app.NotificationManagerCompat;
 import androidx.core.content.ContextCompat;
+import com.getcapacitor.Bridge;
 import com.getcapacitor.BridgeActivity;
+import com.getcapacitor.BridgeWebViewClient;
 import com.getcapacitor.WebViewListener;
 import org.json.JSONException;
 import org.json.JSONObject;
+import dev.lored.koelwebview.cache.CacheManager;
+import android.util.Log; // for temporal logging
 
 public class MainActivity extends BridgeActivity {
 
@@ -41,23 +50,29 @@ public class MainActivity extends BridgeActivity {
     private String currentArtist = "";
     private boolean isPlaying = false;
 
+    private CacheManager cacheManager;
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        Log.d("KoelCache", "MainActivity onCreate");
         createNotificationChannel();
         notificationManager = NotificationManagerCompat.from(this);
         setupMediaSession();
         requestNotificationPermission();
 
+        WebView.setWebContentsDebuggingEnabled(true);
+        cacheManager = new CacheManager(this);
+        
         if (bridge != null) {
             WebView webView = bridge.getWebView();
-
             webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
             webView.getSettings().setDomStorageEnabled(true);
             webView.getSettings().setDatabaseEnabled(true);
 
+            bridge.setWebViewClient(new KoelWebViewClient(bridge));
             webView.addJavascriptInterface(new KoelMediaBridge(), "KoelMediaBridge");
-            webView.postDelayed(() -> injectMediaObserver(webView), 1500);
+            webView.postDelayed(() -> injectMediaObserver(webView), 1000);
             bridge.addWebViewListener(
                 new WebViewListener() {
                     @Override
@@ -96,6 +111,9 @@ public class MainActivity extends BridgeActivity {
         cancelPlaybackNotification();
         if (mediaSession != null) {
             mediaSession.release();
+        }
+        if (cacheManager != null) {
+            cacheManager.shutdown();
         }
         super.onDestroy();
     }
@@ -222,90 +240,29 @@ public class MainActivity extends BridgeActivity {
         WebView webView = bridge.getWebView();
         webView.post(() -> webView.evaluateJavascript("window.__koelNativeMedia && window.__koelNativeMedia." + command + "();", null));
     }
+    private String loadAssetScript(String path) {
+        StringBuilder builder = new StringBuilder();
+
+        try (InputStream input = getAssets().open(path);
+            BufferedReader reader = new BufferedReader(new InputStreamReader(input))) {
+
+            String line;
+            while ((line = reader.readLine()) != null) {
+                builder.append(line).append('\n');
+            }
+
+        } catch (IOException e) {
+            throw new RuntimeException("Cannot load asset: " + path, e);
+        }
+
+        return builder.toString();
+    }
 
     private void injectMediaObserver(WebView webView) {
-        webView.evaluateJavascript(
-            "(function(){\n" +
-            "  if (window.__koelNativeMedia) return;\n" +
-            "  const selectors = {\n" +
-            "    next: ['[aria-label=\"Next\"]','[title=\"Next\"]','.next','button.next'],\n" +
-            "    previous: ['[aria-label=\"Previous\"]','[title=\"Previous\"]','.prev','.previous','button.prev'],\n" +
-            "    play: ['[aria-label=\"Play\"]','[title=\"Play\"]','.play','button.play'],\n" +
-            "    pause: ['[aria-label=\"Pause\"]','[title=\"Pause\"]','.pause','button.pause']\n" +
-            "  };\n" +
-            "  const clickFirst = (names) => names.some((name) => { const el = document.querySelector(name); if (el) { el.click(); return true; } return false; });\n" +
-            "  const audio = () => document.querySelector('audio');\n" +
-            "  const metadata = () => {\n" +
-            "    const media = navigator.mediaSession && navigator.mediaSession.metadata;\n" +
-            "    return {\n" +
-            "      title: (media && media.title) || document.title || 'Koel',\n" +
-            "      artist: (media && media.artist) || '',\n" +
-            "      album: (media && media.album) || ''\n" +
-            "    };\n" +
-            "  };\n" +
-            "  const report = () => {\n" +
-            "    const el = audio();\n" +
-            "    if (!el || !window.KoelMediaBridge) return;\n" +
-            "    const data = metadata();\n" +
-            "    data.playing = !el.paused && !el.ended;\n" +
-            "    data.position = Number.isFinite(el.currentTime) ? el.currentTime : 0;\n" +
-            "    data.duration = Number.isFinite(el.duration) ? el.duration : -1;\n" +
-            "    window.KoelMediaBridge.update(JSON.stringify(data));\n" +
-            "  };\n" +
-            "  const safePlay = (el) => {\n" +
-            "    if (!el) return Promise.resolve();\n" +
-            "    return el.play().catch((error) => {\n" +
-            "      console.error('[Koel native] audio.play() failed', {\n" +
-            "        name: error.name,\n" +
-            "        message: error.message,\n" +
-            "        src: el.currentSrc || el.src,\n" +
-            "        readyState: el.readyState,\n" +
-            "        networkState: el.networkState\n" +
-            "      });\n" +
-            "      throw error;\n" +
-            "    });\n" +
-            "  };\n" +
-            "  window.__koelNativeMedia = {\n" +
-            "    play: () => {\n" +
-            "        const el = audio();\n"+
-            "        if (el) safePlay(el);\n"+
-            "        else clickFirst(selectors.play);\n"+
-            "        setTimeout(report, 250);\n"+
-            "    },\n"+
-            "    pause: () => {\n"+
-            "        const el = audio();\n"+
-            "        if (el) el.pause();\n"+
-            "        else clickFirst(selectors.pause);\n"+
-            "        setTimeout(report, 250);\n"+
-            "    },\n"+
-            "    toggle: () => {\n"+
-            "        const el = audio();\n"+
-            "        if (el && el.paused) safePlay(el);\n"+
-            "        else if (el) el.pause();\n"+
-            "        else if (!clickFirst(selectors.pause)) clickFirst(selectors.play);\n"+
-            "        setTimeout(report, 250);\n"+
-            "    },\n"+
-            "    previous: () => {\n"+
-            "        clickFirst(selectors.previous);\n"+
-            "        setTimeout(report, 500);\n"+
-            "    },\n"+
-            "    next: () => {\n"+
-            "        clickFirst(selectors.next);\n"+
-            "        setTimeout(report, 500);\n"+
-            "    },\n"+
-            "    report\n"+
-            "  };\n"+
-            "  const bind = () => {\n" +
-            "    const el = audio();\n" +
-            "    if (!el || el.__koelNativeBound) return;\n" +
-            "    el.__koelNativeBound = true;\n" +
-            "    ['play','pause','ended','timeupdate','durationchange','loadedmetadata'].forEach((event) => el.addEventListener(event, report));\n" +
-            "  };\n" +
-            "  setInterval(() => { bind(); report(); }, 1000);\n" +
-            "  bind(); report();\n" +
-            "})();",
-            null
-        );
+        String script = loadAssetScript("inject/media_observer.js");
+        if (!script.isEmpty()) {
+            webView.evaluateJavascript(script, null);
+        }
     }
 
     private void createNotificationChannel() {
@@ -330,6 +287,10 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    public void cache(String url) {
+        cacheManager.prefetch(url);
+    }
+
     private final class KoelMediaBridge {
         @JavascriptInterface
         public void update(String payload) {
@@ -344,6 +305,28 @@ public class MainActivity extends BridgeActivity {
             } catch (JSONException ignored) {
                 runOnUiThread(() -> updateMediaSession("Koel", "", false, 0, -1));
             }
+        }
+
+        @JavascriptInterface
+        public void cache(String url) {
+            MainActivity.this.cache(url);
+        }
+    }
+
+    private final class KoelWebViewClient extends BridgeWebViewClient {
+        private KoelWebViewClient(Bridge bridge) {
+            super(bridge);
+        }
+
+        @Override
+        public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+            WebResourceResponse cachedResponse = cacheManager == null ? null : cacheManager.intercept(request);
+
+            if (cachedResponse != null) {
+                return cachedResponse;
+            }
+
+            return super.shouldInterceptRequest(view, request);
         }
     }
 }
